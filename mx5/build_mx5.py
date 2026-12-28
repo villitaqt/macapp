@@ -1,11 +1,11 @@
 """Procedurally builds a Mazda MX-5 (ND, 2016+) roadster in Blender.
 
 Usage:
-    blender --background --python build_mx5.py -- [--out DIR] [--render] [--samples N]
+    blender --background --python build_mx5.py -- [--render] [--samples N]
         [--resolution W H] [--gpu METAL|CUDA|OPTIX|HIP|ONEAPI]
 
-Writes DIR/mx5.blend and DIR/mx5.glb, and with --render also
-DIR/renders/mx5_{front,rear,side,top}.png. DIR defaults to this script's folder.
+Writes mx5.blend and mx5.glb next to this script, and with --render also
+renders/mx5_{front,rear,side,top}.png.
 
 Units are metres; +X points forward, +Y to the car's left, +Z up.
 """
@@ -24,12 +24,12 @@ FRONT_AXLE = WHEELBASE / 2
 REAR_AXLE = -WHEELBASE / 2
 TRACK_HALF = 0.75
 WHEEL_Z = 0.308
+OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def parse_args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     p = argparse.ArgumentParser()
-    p.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__)))
     p.add_argument("--render", action="store_true")
     p.add_argument("--samples", type=int, default=96)
     p.add_argument("--resolution", type=int, nargs=2, default=(1600, 900))
@@ -54,8 +54,8 @@ def apply_transform(obj):
 
 def apply_modifiers(obj):
     activate(obj)
-    for m in list(obj.modifiers):
-        bpy.ops.object.modifier_apply(modifier=m.name)
+    while obj.modifiers:
+        bpy.ops.object.modifier_apply(modifier=obj.modifiers[0].name)
 
 
 def smooth(obj, angle=None):
@@ -93,7 +93,7 @@ def cube(name, loc, dims, mat=None, rot=(0, 0, 0), bevel=0.0, segments=3, taper=
     o.name = name
     o.scale = dims
     apply_transform(o)
-    if taper != 1.0:
+    if not math.isclose(taper, 1.0):
         for v in o.data.vertices:
             if v.co.z > 0:
                 v.co.y *= taper
@@ -327,26 +327,24 @@ def mirrored(half_outline):
     return half_outline + [(x, -y) for x, y in reversed(half_outline)]
 
 
-def build_body(M):
+def loft_body_shell(mat_lib):
     rings = [section(*st) for st in dense_stations()]
     rings = [end_cap_ring(rings[0], 0.02)] + rings + [end_cap_ring(rings[-1], -0.02)]
     n = len(rings[0])
     verts = [v for r in rings for v in r]
-    faces = []
-    for i in range(len(rings) - 1):
-        a, b = i * n, (i + 1) * n
-        for j in range(n):
-            k = (j + 1) % n
-            faces.append((a + j, a + k, b + k, b + j))
-    faces.append(tuple(range(n)))
+    faces = [(i * n + j, i * n + (j + 1) % n, (i + 1) * n + (j + 1) % n, (i + 1) * n + j)
+             for i in range(len(rings) - 1) for j in range(n)]
     last = (len(rings) - 1) * n
-    faces.append(tuple(last + j for j in range(n)))
-    body = new_mesh_obj("Body", verts, faces, M["paint"])
+    faces.extend([tuple(range(n)), tuple(last + j for j in range(n))])
+    body = new_mesh_obj("Body", verts, faces, mat_lib["paint"])
     sub = body.modifiers.new("Subsurf", "SUBSURF")
     sub.levels = 2
     sub.render_levels = 2
     apply_modifiers(body)
+    return body
 
+
+def make_body_cutters(mat_lib):
     cutters = bpy.data.collections.new("BodyCutters")
     bpy.context.scene.collection.children.link(cutters)
 
@@ -358,22 +356,46 @@ def build_body(M):
     for ax in (FRONT_AXLE, REAR_AXLE):
         for s in (1, -1):
             add_cutter(cylinder("ArchCut", (ax, s * 0.86, WHEEL_Z), 0.372, 0.52,
-                                M["wheelwell"], rot=(math.pi / 2, 0, 0), verts=96))
-    add_cutter(cube("CockpitCut", (-0.11, 0, 0.90), (1.02, 1.32, 1.24), M["interior"],
+                                mat_lib["wheelwell"], rot=(math.pi / 2, 0, 0), verts=96))
+    add_cutter(cube("CockpitCut", (-0.11, 0, 0.90), (1.02, 1.32, 1.24), mat_lib["interior"],
                     bevel=0.14, segments=6))
-    add_cutter(cube("GrilleCut", (2.03, 0, 0.335), (0.32, 0.80, 0.20), M["grille"],
+    add_cutter(cube("GrilleCut", (2.03, 0, 0.335), (0.32, 0.80, 0.20), mat_lib["grille"],
                     bevel=0.07, segments=5, taper=1.22))
     for x, tilt in ((0.47, -0.10), (-0.60, 0.06)):
         for s in (1, -1):
             add_cutter(cube("DoorGap", (x, s * 0.82, 0.62), (0.005, 0.40, 0.76),
-                            M["black_trim"], rot=(0, tilt, 0)))
+                            mat_lib["black_trim"], rot=(0, tilt, 0)))
     hood = mirrored([(0.43, 0.30), (0.45, 0.57), (1.00, 0.585), (1.52, 0.54),
                      (1.74, 0.42), (1.83, 0.22)])
-    add_cutter(seam_cutter("HoodSeam", hood, 0.45, 1.2, M["black_trim"]))
+    add_cutter(seam_cutter("HoodSeam", hood, 0.45, 1.2, mat_lib["black_trim"]))
     trunk = mirrored([(-0.80, 0.30), (-0.82, 0.56), (-1.30, 0.62), (-1.72, 0.58),
                       (-1.86, 0.40), (-1.90, 0.18)])
-    add_cutter(seam_cutter("TrunkSeam", trunk, 0.70, 1.3, M["black_trim"]))
+    add_cutter(seam_cutter("TrunkSeam", trunk, 0.70, 1.3, mat_lib["black_trim"]))
+    return cutters
 
+
+def paint_lower_trim(body, mat_lib):
+    """Unpainted lower bumper sections, split along clean edge loops."""
+    bm = bmesh.new()
+    bm.from_mesh(body.data)
+    for co, no in (((0, 0, 0.40), (0, 0, 1)), ((-1.75, 0, 0), (1, 0, 0)),
+                   ((0, 0, 0.215), (0, 0, 1)), ((1.80, 0, 0), (1, 0, 0))):
+        bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
+                               plane_co=co, plane_no=no)
+    mats = body.data.materials
+    paint, trim = mats.find(mat_lib["paint"].name), mats.find(mat_lib["black_trim"].name)
+    for f in bm.faces:
+        x, _, z = f.calc_center_median()
+        if f.material_index == paint and ((x < -1.75 and z < 0.40)
+                                          or (x > 1.80 and z < 0.215)):
+            f.material_index = trim
+    bm.to_mesh(body.data)
+    bm.free()
+
+
+def build_body(mat_lib):
+    body = loft_body_shell(mat_lib)
+    cutters = make_body_cutters(mat_lib)
     mod = body.modifiers.new("Cuts", "BOOLEAN")
     mod.operation = "DIFFERENCE"
     mod.solver = "EXACT"
@@ -382,33 +404,17 @@ def build_body(M):
     if hasattr(mod, "material_mode"):
         mod.material_mode = "TRANSFER"
     apply_modifiers(body)
-    for o in list(cutters.objects):
-        bpy.data.objects.remove(o, do_unlink=True)
+    while cutters.objects:
+        bpy.data.objects.remove(cutters.objects[0], do_unlink=True)
     bpy.data.collections.remove(cutters)
-
-    # Unpainted lower bumper sections, split along clean edge loops.
-    bm = bmesh.new()
-    bm.from_mesh(body.data)
-    for co, no in (((0, 0, 0.40), (0, 0, 1)), ((-1.75, 0, 0), (1, 0, 0)),
-                   ((0, 0, 0.215), (0, 0, 1)), ((1.80, 0, 0), (1, 0, 0))):
-        bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
-                               plane_co=co, plane_no=no)
-    mats = body.data.materials
-    paint, trim = mats.find(M["paint"].name), mats.find(M["black_trim"].name)
-    for f in bm.faces:
-        x, _, z = f.calc_center_median()
-        if f.material_index == paint and ((x < -1.75 and z < 0.40)
-                                          or (x > 1.80 and z < 0.215)):
-            f.material_index = trim
-    bm.to_mesh(body.data)
-    bm.free()
+    paint_lower_trim(body, mat_lib)
     smooth(body, angle=40)
     return body
 
 
 # ---------------------------------------------------------------- details
 
-def build_windshield(M):
+def build_windshield(mat_lib):
     bl, tl = Vector((0.47, 0.67, 0.835)), Vector((0.04, 0.585, 1.165))
     nu, nv = 16, 6
     normal = Vector((0.6, 0, 0.8)).normalized()
@@ -422,7 +428,7 @@ def build_windshield(M):
             grid.append(tuple(p))
     faces = [(i * (nu + 1) + j, i * (nu + 1) + j + 1, (i + 1) * (nu + 1) + j + 1,
               (i + 1) * (nu + 1) + j) for i in range(nv) for j in range(nu)]
-    glass = new_mesh_obj("Windshield", grid, faces, M["glass"])
+    glass = new_mesh_obj("Windshield", grid, faces, mat_lib["glass"])
     sol = glass.modifiers.new("Solidify", "SOLIDIFY")
     sol.thickness = 0.006
     apply_modifiers(glass)
@@ -434,76 +440,77 @@ def build_windshield(M):
     loop = ([at(0, j) for j in range(nu + 1)] + [at(i, nu) for i in range(1, nv + 1)]
             + [at(nv, j) for j in range(nu - 1, -1, -1)]
             + [at(i, 0) for i in range(nv - 1, 0, -1)])
-    tube("WindshieldFrame", loop, 0.018, M["black_trim"], cyclic=True)
+    tube("WindshieldFrame", loop, 0.018, mat_lib["black_trim"], cyclic=True)
 
 
-def build_interior(M):
-    cube("Dashboard", (0.33, 0, 0.72), (0.22, 1.30, 0.22), M["interior"], bevel=0.06)
-    cube("Console", (0.0, 0, 0.42), (0.75, 0.22, 0.20), M["interior"], bevel=0.04)
-    cube("Shifter", (0.02, 0, 0.56), (0.03, 0.03, 0.10), M["chrome"], bevel=0.01)
-    sphere("ShiftKnob", (0.02, 0, 0.62), (0.03, 0.03, 0.03), M["interior"])
+def build_interior(mat_lib):
+    cube("Dashboard", (0.33, 0, 0.72), (0.22, 1.30, 0.22), mat_lib["interior"], bevel=0.06)
+    cube("Console", (0.0, 0, 0.42), (0.75, 0.22, 0.20), mat_lib["interior"], bevel=0.04)
+    cube("Shifter", (0.02, 0, 0.56), (0.03, 0.03, 0.10), mat_lib["chrome"], bevel=0.01)
+    sphere("ShiftKnob", (0.02, 0, 0.62), (0.03, 0.03, 0.03), mat_lib["interior"])
     for s in (1, -1):
         y = s * 0.34
-        cushion = cube("SeatCushion", (-0.22, y, 0.36), (0.50, 0.46, 0.13), M["seat"],
+        cushion = cube("SeatCushion", (-0.22, y, 0.36), (0.50, 0.46, 0.13), mat_lib["seat"],
                        bevel=0.05)
-        back = cube("SeatBack", (-0.50, y, 0.72), (0.12, 0.46, 0.68), M["seat"],
+        back = cube("SeatBack", (-0.50, y, 0.72), (0.12, 0.46, 0.68), mat_lib["seat"],
                     rot=(0, -0.28, 0), bevel=0.05)
         bolsters = [cube("Bolster", (-0.50, y + d * 0.22, 0.66), (0.16, 0.06, 0.50),
-                         M["seat_stitch"], rot=(0, -0.28, 0), bevel=0.025) for d in (1, -1)]
+                         mat_lib["seat_stitch"], rot=(0, -0.28, 0), bevel=0.025) for d in (1, -1)]
         seat = join("Seat", [cushion, back, *bolsters])
         smooth(seat, angle=50)
         hoop = [(-0.66, y + 0.2 * math.cos(a), 0.86 + 0.26 * math.sin(a))
                 for a in (math.pi * k / 24 for k in range(25))]
-        tube("RollHoop", hoop, 0.022, M["black_trim"])
+        tube("RollHoop", hoop, 0.022, mat_lib["black_trim"])
     # Left-hand drive steering wheel.
     wheel_loc = Vector((0.12, 0.34, 0.80))
     rot = (0, math.radians(-62), 0)
-    torus("SteeringWheel", wheel_loc, 0.18, 0.018, M["interior"], rot=rot)
-    cylinder("SteeringHub", wheel_loc, 0.055, 0.05, M["interior"], rot=rot, verts=32)
+    torus("SteeringWheel", wheel_loc, 0.18, 0.018, mat_lib["interior"], rot=rot)
+    cylinder("SteeringHub", wheel_loc, 0.055, 0.05, mat_lib["interior"], rot=rot, verts=32)
     for a in (math.pi / 2, math.pi * 7 / 6, math.pi * 11 / 6):
-        o = cube("SteeringSpoke", (0, 0, 0), (0.16, 0.035, 0.012), M["chrome"])
+        o = cube("SteeringSpoke", (0, 0, 0), (0.16, 0.035, 0.012), mat_lib["chrome"])
         o.data.transform(Matrix.Rotation(a, 4, "Z") @ Matrix.Translation((0.08, 0, 0)))
         o.location = wheel_loc
         o.rotation_euler = rot
 
 
-def build_wheel(M):
+def build_wheel(mat_lib):
     parts = []
     # 205/45 R17 tyre on a 17" rim.
-    tire = torus("Tire", (0, 0, 0), 0.25, 0.06, M["tire"], major_seg=96, minor_seg=24)
+    tire = torus("Tire", (0, 0, 0), 0.25, 0.06, mat_lib["tire"], major_seg=96, minor_seg=24)
     tire.scale = (1, 1, 1.7)
     apply_transform(tire)
-    parts.append(tire)
-    parts.append(cylinder("Barrel", (0, 0, 0), 0.214, 0.17, M["alloy"], verts=64,
-                          fill="NOTHING"))
-    parts.append(torus("Lip", (0, 0, 0.082), 0.214, 0.011, M["alloy"]))
-    parts.append(cylinder("BackPlate", (0, 0, -0.065), 0.21, 0.01, M["wheelwell"],
-                          verts=64))
-    parts.append(cylinder("Disc", (0, 0, -0.03), 0.16, 0.022, M["brake"], verts=64))
     a = math.radians(160)
-    parts.append(cube("Caliper", (0.145 * math.cos(a), 0.145 * math.sin(a), -0.02),
-                      (0.055, 0.13, 0.05), M["caliper"], rot=(0, 0, a), bevel=0.012))
-    parts.append(cylinder("Hub", (0, 0, 0.055), 0.06, 0.035, M["alloy"], verts=40))
-    parts.append(cylinder("CenterCap", (0, 0, 0.074), 0.036, 0.008, M["black_gloss"],
-                          verts=40))
+    parts.extend([
+        tire,
+        cylinder("Barrel", (0, 0, 0), 0.214, 0.17, mat_lib["alloy"], verts=64,
+                 fill="NOTHING"),
+        torus("Lip", (0, 0, 0.082), 0.214, 0.011, mat_lib["alloy"]),
+        cylinder("BackPlate", (0, 0, -0.065), 0.21, 0.01, mat_lib["wheelwell"], verts=64),
+        cylinder("Disc", (0, 0, -0.03), 0.16, 0.022, mat_lib["brake"], verts=64),
+        cube("Caliper", (0.145 * math.cos(a), 0.145 * math.sin(a), -0.02),
+             (0.055, 0.13, 0.05), mat_lib["caliper"], rot=(0, 0, a), bevel=0.012),
+        cylinder("Hub", (0, 0, 0.055), 0.06, 0.035, mat_lib["alloy"], verts=40),
+        cylinder("CenterCap", (0, 0, 0.074), 0.036, 0.008, mat_lib["black_gloss"],
+                 verts=40),
+    ])
     for i in range(5):
         base = math.radians(72 * i)
         for d in (-0.13, 0.13):
             ang = base + d
             r = 0.13
             parts.append(cube("Spoke", (r * math.cos(ang), r * math.sin(ang), 0.06),
-                              (0.16, 0.026, 0.022), M["alloy"], rot=(0, 0, ang),
+                              (0.16, 0.026, 0.022), mat_lib["alloy"], rot=(0, 0, ang),
                               bevel=0.006, segments=2))
         lug = base + math.radians(36)
         parts.append(cylinder("Lug", (0.045 * math.cos(lug), 0.045 * math.sin(lug), 0.075),
-                              0.008, 0.01, M["chrome"], verts=6))
+                              0.008, 0.01, mat_lib["chrome"], verts=6))
     wheel = join("Wheel", parts)
     smooth(wheel, angle=35)
     return wheel
 
 
-def place_wheels(M):
-    wheel = build_wheel(M)
+def place_wheels(mat_lib):
+    wheel = build_wheel(mat_lib)
     steer = math.radians(10)
     for name, ax, s in (("FL", FRONT_AXLE, 1), ("FR", FRONT_AXLE, -1),
                         ("RL", REAR_AXLE, 1), ("RR", REAR_AXLE, -1)):
@@ -516,7 +523,7 @@ def place_wheels(M):
     bpy.data.objects.remove(wheel, do_unlink=True)
 
 
-def build_lights(M):
+def build_lights(mat_lib):
     for s in (1, -1):
         rot = Euler((0, math.radians(20), -s * math.radians(28)))
         fwd = Vector((1, 0, 0))
@@ -524,33 +531,33 @@ def build_lights(M):
         out = Vector((0, s, 0))
         out.rotate(rot)
         centre = Vector((1.69, s * 0.58, 0.695))
-        sphere("Headlight", centre, (0.24, 0.085, 0.05), M["headlight"], rot=rot)
+        sphere("Headlight", centre, (0.24, 0.085, 0.05), mat_lib["headlight"], rot=rot)
         sphere("Projector", centre + fwd * 0.08 + Vector((0, 0, 0.03)),
-               (0.034, 0.034, 0.028), M["chrome"])
+               (0.034, 0.034, 0.028), mat_lib["chrome"])
         sphere("DRL", centre + out * 0.045 + Vector((0, 0, 0.022)),
-               (0.15, 0.010, 0.010), M["drl"], rot=rot)
+               (0.15, 0.010, 0.010), mat_lib["drl"], rot=rot)
 
-        lens = cylinder("TailLens", (-1.94, s * 0.56, 0.79), 0.07, 0.09, M["taillight"],
+        lens = cylinder("TailLens", (-1.94, s * 0.56, 0.79), 0.07, 0.09, mat_lib["taillight"],
                         rot=(0, math.pi / 2, 0), verts=48)
-        ring = torus("TailRing", (-1.987, s * 0.56, 0.79), 0.055, 0.009, M["tail_led"],
+        ring = torus("TailRing", (-1.987, s * 0.56, 0.79), 0.055, 0.009, mat_lib["tail_led"],
                      rot=(0, math.pi / 2, 0))
         for o in (lens, ring):
             o.scale = (1, 1.3, 1)
             apply_transform(o)
-        sphere("TailCore", (-1.985, s * 0.56, 0.79), (0.01, 0.035, 0.026), M["tail_led"])
+        sphere("TailCore", (-1.985, s * 0.56, 0.79), (0.01, 0.035, 0.026), mat_lib["tail_led"])
 
-        sphere("Mirror", (0.39, s * 0.88, 0.905), (0.05, 0.09, 0.048), M["paint"])
-        sphere("MirrorGlass", (0.355, s * 0.885, 0.905), (0.02, 0.078, 0.038), M["chrome"])
-        sphere("MirrorArm", (0.42, s * 0.80, 0.845), (0.05, 0.065, 0.03), M["paint"],
+        sphere("Mirror", (0.39, s * 0.88, 0.905), (0.05, 0.09, 0.048), mat_lib["paint"])
+        sphere("MirrorGlass", (0.355, s * 0.885, 0.905), (0.02, 0.078, 0.038), mat_lib["chrome"])
+        sphere("MirrorArm", (0.42, s * 0.80, 0.845), (0.05, 0.065, 0.03), mat_lib["paint"],
                rot=(s * math.radians(-35), 0, 0))
 
-        cylinder("Exhaust", (-1.965, s * 0.40, 0.30), 0.042, 0.10, M["chrome"],
+        cylinder("Exhaust", (-1.965, s * 0.40, 0.30), 0.042, 0.10, mat_lib["chrome"],
                  rot=(0, math.pi / 2, 0), verts=40)
-        cylinder("ExhaustInner", (-1.97, s * 0.40, 0.30), 0.033, 0.105, M["wheelwell"],
+        cylinder("ExhaustInner", (-1.97, s * 0.40, 0.30), 0.033, 0.105, mat_lib["wheelwell"],
                  rot=(0, math.pi / 2, 0), verts=40)
 
 
-    cube("Plate", (-2.005, 0, 0.56), (0.012, 0.305, 0.152), M["plate"], bevel=0.004)
+    cube("Plate", (-2.005, 0, 0.56), (0.012, 0.305, 0.152), mat_lib["plate"], bevel=0.004)
     bpy.ops.object.text_add(location=(-2.013, 0, 0.56),
                             rotation=(math.pi / 2, 0, -math.pi / 2))
     t = bpy.context.active_object
@@ -561,10 +568,10 @@ def build_lights(M):
     t.data.align_x = "CENTER"
     t.data.align_y = "CENTER"
     bpy.ops.object.convert(target="MESH")
-    set_mat(bpy.context.active_object, M["plate_text"])
+    set_mat(bpy.context.active_object, mat_lib["plate_text"])
 
-    torus("Badge", (1.945, 0, 0.465), 0.045, 0.006, M["chrome"], rot=(0, math.pi / 2, 0))
-    cube("BadgeWing", (1.95, 0, 0.465), (0.006, 0.07, 0.012), M["chrome"])
+    torus("Badge", (1.945, 0, 0.465), 0.045, 0.006, mat_lib["chrome"], rot=(0, math.pi / 2, 0))
+    cube("BadgeWing", (1.95, 0, 0.465), (0.006, 0.07, 0.012), mat_lib["chrome"])
 
 
 # ---------------------------------------------------------------- scene
@@ -661,23 +668,22 @@ def main():
     bpy.context.view_layer.active_layer_collection = \
         bpy.context.view_layer.layer_collection.children["MX5"]
 
-    M = make_materials()
-    build_body(M)
-    build_windshield(M)
-    build_interior(M)
-    place_wheels(M)
-    build_lights(M)
+    mat_lib = make_materials()
+    build_body(mat_lib)
+    build_windshield(mat_lib)
+    build_interior(mat_lib)
+    place_wheels(mat_lib)
+    build_lights(mat_lib)
 
     bpy.context.view_layer.active_layer_collection = bpy.context.view_layer.layer_collection
     cam = build_studio(args)
 
-    os.makedirs(args.out, exist_ok=True)
-    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(args.out, "mx5.blend"))
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT_DIR, "mx5.blend"))
     activate(*car.objects)
-    bpy.ops.export_scene.gltf(filepath=os.path.join(args.out, "mx5.glb"),
+    bpy.ops.export_scene.gltf(filepath=os.path.join(OUT_DIR, "mx5.glb"),
                               export_format="GLB", use_selection=True)
     if args.render:
-        render_views(cam, os.path.join(args.out, "renders"))
+        render_views(cam, os.path.join(OUT_DIR, "renders"))
 
 
 if __name__ == "__main__":
